@@ -31,19 +31,53 @@ SampleRule::SampleRule() :
     }
 
 void SampleRule::transform(std::deque<unsigned int>& bytes) {
-    const bool wav_write =
+    // Classic LSDj (<9) pattern:
+    //   [0]=0x25|F [1]=pan_data
+    //   [2]=0x1a|F [3]=0x00 (mute)
+    //   [4]=0x30|F [5]...[36]=wav data (16 bytes x2)
+    //   [38]=pitch_cmd [39]=data [40]=pitch_cmd [41]=data
+    //   [42]=0x25|F [43]=pan_restore
+    const bool wav_write_classic =
         bytes[0] == (0x25 | FLAG_CMD) &&
         bytes[4] == (0x30 | FLAG_CMD) &&
         bytes[42] == (0x25 | FLAG_CMD);
 
-    if (!wav_write) {
+    // LSDj 9+ pattern: $25 pan is still first, but $1A mute may be
+    // at offset 2 OR $30 WAV write may start at offset 2 (no $1A mute before WAV block).
+    // Pattern: [0]=0x25|F [1]=pan_data [2]=0x30|F ... [40]=0x25|F
+    const bool wav_write_lsdj9 =
+        bytes[0] == (0x25 | FLAG_CMD) &&
+        bytes[2] == (0x30 | FLAG_CMD) &&
+        bytes[40] == (0x25 | FLAG_CMD);
+
+    int wav_start_offset;   // index of 0x30 cmd
+    int pitch_offset;       // index of first pitch cmd
+    int pan_end_offset;     // index of final 0x25 cmd
+
+    if (wav_write_classic) {
+        wav_start_offset = 4;
+        pitch_offset = 38;
+        pan_end_offset = 42;
+    } else if (wav_write_lsdj9) {
+        wav_start_offset = 2;
+        pitch_offset = 36;
+        pan_end_offset = 40;
+    } else {
         return;
     }
 
+    // Verify WAV register sequence (0x30..0x3F)
+    for (int r = 0; r < 16; ++r) {
+        if (bytes[wav_start_offset + r * 2] != ((unsigned)(0x30 + r) | FLAG_CMD)) {
+            return;
+        }
+    }
+
     std::vector<unsigned char> sample_contents;
-    for (int i = 5; i < 5 + 32; i += 2) {
+    for (int i = wav_start_offset + 1; i < wav_start_offset + 1 + 32; i += 2) {
         sample_contents.push_back(bytes[i]);
     }
+
     SampleLocations::iterator sample_location = sample_locations.find(sample_contents);
     if (sample_location == sample_locations.end()) {
         sample_location = sample_locations.insert(std::make_pair(sample_contents, write_location)).first;
@@ -61,16 +95,21 @@ void SampleRule::transform(std::deque<unsigned int>& bytes) {
     unsigned int new_pitch_msb;
 
     // Sample pitch update differs between LSDj versions.
-    if (bytes[38] == (0x1d | FLAG_CMD) && bytes[40] == (0x1e | FLAG_CMD)) {
-        new_pitch_lsb = bytes[39];
-        new_pitch_msb = bytes[41];
-    } else if (bytes[38] == (0x1e | FLAG_CMD) && bytes[40] == (0x1d | FLAG_CMD)) {
-        new_pitch_msb = bytes[39];
-        new_pitch_lsb = bytes[41];
+    if (bytes[pitch_offset] == (0x1d | FLAG_CMD) && bytes[pitch_offset + 2] == (0x1e | FLAG_CMD)) {
+        new_pitch_lsb = bytes[pitch_offset + 1];
+        new_pitch_msb = bytes[pitch_offset + 3];
+    } else if (bytes[pitch_offset] == (0x1e | FLAG_CMD) && bytes[pitch_offset + 2] == (0x1d | FLAG_CMD)) {
+        new_pitch_msb = bytes[pitch_offset + 1];
+        new_pitch_lsb = bytes[pitch_offset + 3];
     } else {
-        fprintf(stderr, "Sample pitch not found\n");
+        fprintf(stderr, "Sample pitch not found at offset %d (cmd=%02x/%02x)\n",
+                pitch_offset,
+                bytes[pitch_offset] & 0xff,
+                bytes[pitch_offset + 2] & 0xff);
         return;
     }
+
+    (void)pan_end_offset;
     bytes.clear();
 
     if (new_pitch_lsb == pitch_lsb_state && new_pitch_msb == pitch_msb_state &&

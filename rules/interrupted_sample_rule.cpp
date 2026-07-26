@@ -21,9 +21,13 @@
 #include <cassert>
 
 void InterruptedSampleRule::transform(std::deque<unsigned int>& bytes) {
+    // Classic LSDj (<9): $25 at [0], $30 at [4], $25 at [43] or [44]
+    // LSDj 9+: $25 at [0], $30 at [2], $25 at [41] or [42]
     const bool interrupted_sample =
         (bytes[0] == (0x25 | FLAG_CMD) && bytes[4] == (0x30 | FLAG_CMD) && bytes[43] == (0x25 | FLAG_CMD)) ||
-        (bytes[0] == (0x25 | FLAG_CMD) && bytes[5] == (0x30 | FLAG_CMD) && bytes[43] == (0x25 | FLAG_CMD));
+        (bytes[0] == (0x25 | FLAG_CMD) && bytes[5] == (0x30 | FLAG_CMD) && bytes[43] == (0x25 | FLAG_CMD)) ||
+        (bytes[0] == (0x25 | FLAG_CMD) && bytes[2] == (0x30 | FLAG_CMD) && bytes[41] == (0x25 | FLAG_CMD)) ||
+        (bytes[0] == (0x25 | FLAG_CMD) && bytes[3] == (0x30 | FLAG_CMD) && bytes[41] == (0x25 | FLAG_CMD));
 
     if (!interrupted_sample) {
         return;
