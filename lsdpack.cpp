@@ -16,12 +16,14 @@
    with this program; if not, write to the Free Software Foundation, Inc.,
    51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA. }}} */
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "gambatte.h"
 
@@ -39,6 +41,91 @@ IWriter* writer;
 // Forced slots: если не пуст, записываем только эти слоты (0-based индексы)
 // Заполняется из --force-slots N1,N2,...
 static std::set<int> forced_slots;
+
+// -w: помимо .s рендерим каждую записанную песню в 44.1 kHz stereo WAV-превью
+// (<basename>-song<N>.wav). gambatte выдаёт звук на 2097152 Гц; приводим к 44100
+// прямоугольным (box) фильтром — для превью более чем достаточно.
+static int wav_seconds = 0;               // 0 = выключено
+static const long WAV_IN_RATE = 2097152;
+static const long WAV_OUT_RATE = 44100;
+static bool wav_capturing = false;
+static std::vector<int16_t> wav_pcm;       // interleaved L,R @ WAV_OUT_RATE
+static double wav_acc_l = 0.0;
+static double wav_acc_r = 0.0;
+static long wav_acc_n = 0;
+static double wav_frac = 0.0;              // накопленная доля входного шага
+
+static void wav_reset() {
+    wav_pcm.clear();
+    wav_acc_l = wav_acc_r = 0.0;
+    wav_acc_n = 0;
+    wav_frac = 0.0;
+}
+
+static int16_t wav_clamp(double v) {
+    if (v > 32767.0) return 32767;
+    if (v < -32768.0) return -32768;
+    return (int16_t)v;
+}
+
+// Прогоняет один кадр звука gambatte (interleaved uint32: младшее слово — левый
+// канал, старшее — правый, signed 16-bit) через box-ресемплер в wav_pcm.
+static void wav_feed(const gambatte::uint_least32_t* buf, std::size_t samples) {
+    const double step = (double)WAV_IN_RATE / (double)WAV_OUT_RATE;
+    const std::size_t want = (std::size_t)wav_seconds * (std::size_t)WAV_OUT_RATE * 2;
+    for (std::size_t i = 0; i < samples; ++i) {
+        wav_acc_l += (double)(int16_t)(buf[i] & 0xffff);
+        wav_acc_r += (double)(int16_t)(buf[i] >> 16);
+        ++wav_acc_n;
+        wav_frac += 1.0;
+        if (wav_frac >= step) {
+            wav_frac -= step;
+            const double inv = wav_acc_n ? 1.0 / (double)wav_acc_n : 0.0;
+            wav_pcm.push_back(wav_clamp(wav_acc_l * inv));
+            wav_pcm.push_back(wav_clamp(wav_acc_r * inv));
+            wav_acc_l = wav_acc_r = 0.0;
+            wav_acc_n = 0;
+            if (wav_pcm.size() >= want) {
+                wav_capturing = false;
+                return;
+            }
+        }
+    }
+}
+
+static void wav_write(const std::string& path) {
+    std::size_t want = (std::size_t)wav_seconds * (std::size_t)WAV_OUT_RATE * 2;
+    if (wav_pcm.size() < want) {
+        wav_pcm.resize(want, 0); // добить тишиной, если песня короче
+    } else if (wav_pcm.size() > want) {
+        wav_pcm.resize(want);
+    }
+    const uint32_t data_bytes = (uint32_t)(wav_pcm.size() * sizeof(int16_t));
+    const uint32_t byte_rate = (uint32_t)(WAV_OUT_RATE * 2 * 2);
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) {
+        fprintf(stderr, "Opening '%s' for write failed\n", path.c_str());
+        return;
+    }
+    auto w32 = [&](uint32_t v) { unsigned char b[4] = { (unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16), (unsigned char)(v >> 24) }; fwrite(b, 1, 4, f); };
+    auto w16 = [&](uint16_t v) { unsigned char b[2] = { (unsigned char)v, (unsigned char)(v >> 8) }; fwrite(b, 1, 2, f); };
+    fwrite("RIFF", 1, 4, f);
+    w32(36 + data_bytes);
+    fwrite("WAVE", 1, 4, f);
+    fwrite("fmt ", 1, 4, f);
+    w32(16);                 // PCM chunk size
+    w16(1);                  // PCM
+    w16(2);                  // stereo
+    w32((uint32_t)WAV_OUT_RATE);
+    w32(byte_rate);
+    w16(4);                  // block align
+    w16(16);                 // bits per sample
+    fwrite("data", 1, 4, f);
+    w32(data_bytes);
+    fwrite(wav_pcm.data(), sizeof(int16_t), wav_pcm.size(), f);
+    fclose(f);
+    printf("Preview WAV: %s\n", path.c_str());
+}
 
 // Detects LSDj major version from ROM header.
 // LSDj stores version string at $0134 (title area).
@@ -72,6 +159,9 @@ void run_one_frame() {
     size_t samples = 35112;
     static gambatte::uint_least32_t audioBuffer[35112 + 2064];
     gameboy.runFor(0, 0, &audioBuffer[0], samples);
+    if (wav_capturing) {
+        wav_feed(audioBuffer, samples);
+    }
 }
 
 void wait(float seconds) {
@@ -125,9 +215,25 @@ bool load_song(int position) {
 
 bool sound_enabled;
 
-void play_song() {
+// "<out_path без .s>-song<one_based>.wav"
+static std::string wav_path_for_song(int one_based) {
+    std::string base = out_path;
+    size_t dot = base.rfind('.');
+    if (dot != std::string::npos) {
+        base.erase(dot);
+    }
+    char suffix[24];
+    snprintf(suffix, sizeof(suffix), "-song%d.wav", one_based);
+    return base + suffix;
+}
+
+void play_song(int song_one_based) {
     int seconds_elapsed = 0;
     sound_enabled = false;
+    if (wav_seconds > 0) {
+        wav_reset();
+        wav_capturing = true;
+    }
     writer->record_song_start(out_path.c_str());
     press(START);
     if (!sound_enabled) {
@@ -137,10 +243,18 @@ void play_song() {
     while (sound_enabled) {
         wait(1);
 
+        if (wav_seconds > 0 && !wav_capturing) {
+            break; // превью нужной длины собрано — дальше песню не гоняем
+        }
         if (++seconds_elapsed == 60 * 60) {
             fputs("Aborted: Song still playing after one hour. Please add a HFF command to song end to stop recording.\n", stderr);
             exit(1);
         }
+    }
+    wav_capturing = false;
+
+    if (wav_seconds > 0) {
+        wav_write(wav_path_for_song(song_one_based));
     }
 }
 
@@ -269,7 +383,7 @@ void record_gb(int argc, char* argv[], bool dmg_mode) {
             }
             if (should_record) {
                 printf("Playing song %i...\n", song_index + 1);
-                play_song();
+                play_song(song_index + 1);
             }
         }
     }
@@ -292,7 +406,7 @@ void record_gbs(int argc, char* argv[], bool dmg_mode) {
                 snprintf(suffix, sizeof(suffix), "-%i.s", song_index + 1);
                 make_out_path(argv[optind], suffix);
 
-                play_song();
+                play_song(song_index + 1);
                 writer->write_music_to_disk();
             }
 
@@ -315,7 +429,7 @@ void record_dump(int argc, char* argv[], bool dmg_mode) {
                 snprintf(suffix, sizeof(suffix), "-%i.txt", song_index + 1);
                 make_out_path(argv[optind], suffix);
 
-                play_song();
+                play_song(song_index + 1);
             }
         }
     }
@@ -323,11 +437,12 @@ void record_dump(int argc, char* argv[], bool dmg_mode) {
 }
 
 void print_help_and_exit() {
-    puts("usage: lsdpack [-g] [-r] [-d] [lsdj.gb lsdj2.gb ...]");
+    puts("usage: lsdpack [-g] [-r] [-d] [-w seconds] [lsdj.gb[:slots] ...]");
     puts("");
     puts("-g: .gbs conversion");
     puts("-r: raw register dump; optimizations disabled");
     puts("-d: record using emulated DMG (default: CGB)");
+    puts("-w: also render each selected song to a 44.1 kHz stereo WAV preview");
     exit(1);
 }
 
@@ -337,7 +452,7 @@ int main(int argc, char* argv[]) {
     bool dmg_mode = false;
 
     int c;
-    while ((c = getopt(argc, argv, "grd")) != -1) {
+    while ((c = getopt(argc, argv, "grdw:")) != -1) {
         switch (c) {
             case 'g':
                 puts(".gbs mode enabled");
@@ -350,6 +465,14 @@ int main(int argc, char* argv[]) {
             case 'd':
                 puts("recording using emulated DMG");
                 dmg_mode = true;
+                break;
+            case 'w':
+                wav_seconds = optarg ? atoi(optarg) : 0;
+                if (wav_seconds < 1 || wav_seconds > 600) {
+                    fputs("Preview duration must be 1..600 seconds.\n", stderr);
+                    exit(1);
+                }
+                printf("WAV preview: %d s per song\n", wav_seconds);
                 break;
             default:
                 print_help_and_exit();
