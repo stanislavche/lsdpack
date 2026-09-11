@@ -450,7 +450,19 @@ void print_help_and_exit() {
 // -p: не записываем. Грузим готовый .gb, мешаем кнопки, чтобы дойти до
 // воспроизведения, и рендерим wav_seconds секунд в <name>-play.wav. Для
 // A/B-сравнения "как играет собранный ROM" против LSDj-референса.
-void play_rom_to_wav(const char* path) {
+// С -p -r ещё и дампим все $FFxx-записи в <name>-play.txt (формат как у -r).
+static FILE* g_play_trace = nullptr;
+static unsigned long g_play_trace_last = 0;
+static bool g_play_trace_armed = false;
+void play_write_handler(char p, char data, unsigned long cc) {
+    if (!g_play_trace_armed || !g_play_trace) return;
+    unsigned reg = (unsigned char)p;
+    if (reg < 0x10 || reg >= 0x40) return;
+    if (g_play_trace_last == 0) g_play_trace_last = cc;
+    fprintf(g_play_trace, "%08lx ff%02x=%02x\n", cc - g_play_trace_last, reg, (unsigned char)data);
+    g_play_trace_last = cc;
+}
+void play_rom_to_wav(const char* path, bool trace) {
     if (gameboy.load(path, gameboy.FORCE_DMG)) {
         fprintf(stderr, "Loading %s failed\n", path);
         exit(1);
@@ -458,19 +470,28 @@ void play_rom_to_wav(const char* path) {
     printf("Loaded %s (play-to-wav)\n", path);
     fflush(stdout);
     if (wav_seconds <= 0) wav_seconds = 30;
+
+    std::string base = path;
+    size_t dot = base.rfind('.');
+    if (dot != std::string::npos) base.erase(dot);
+
+    if (trace) {
+        g_play_trace = fopen((base + "-play.txt").c_str(), "w");
+        gameboy.setWriteHandler(play_write_handler);
+    }
+
     wait(2.f);
     for (int i = 0; i < 12; ++i) { press(A, 0.15f); press(0); }
     wait(1.f);
     wav_reset();
     wav_capturing = true;
+    g_play_trace_armed = trace;
     int guard = 0;
     while (wav_capturing && guard++ < 60 * (wav_seconds + 4)) run_one_frame();
     wav_capturing = false;
-    std::string out = path;
-    size_t dot = out.rfind('.');
-    if (dot != std::string::npos) out.erase(dot);
-    out += "-play.wav";
-    wav_write(out);
+    g_play_trace_armed = false;
+    if (g_play_trace) { fclose(g_play_trace); g_play_trace = nullptr; printf("Trace: %s-play.txt\n", base.c_str()); }
+    wav_write(base + "-play.wav");
 }
 
 int main(int argc, char* argv[]) {
@@ -519,7 +540,7 @@ int main(int argc, char* argv[]) {
 
     if (play_mode) {
         gameboy.setWriteHandler([](char, char, unsigned long){});
-        for (; optind < argc; ++optind) play_rom_to_wav(argv[optind]);
+        for (; optind < argc; ++optind) play_rom_to_wav(argv[optind], dump_mode);
         puts("OK");
         return 0;
     }
