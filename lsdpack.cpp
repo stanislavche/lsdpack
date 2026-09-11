@@ -437,23 +437,55 @@ void record_dump(int argc, char* argv[], bool dmg_mode) {
 }
 
 void print_help_and_exit() {
-    puts("usage: lsdpack [-g] [-r] [-d] [-w seconds] [lsdj.gb[:slots] ...]");
+    puts("usage: lsdpack [-g] [-r] [-d] [-p] [-w seconds] [lsdj.gb[:slots] ...]");
     puts("");
     puts("-g: .gbs conversion");
     puts("-r: raw register dump; optimizations disabled");
     puts("-d: record using emulated DMG (default: CGB)");
+    puts("-p: play a finished .gb ROM and render <name>-play.wav (no recording)");
     puts("-w: also render each selected song to a 44.1 kHz stereo WAV preview");
     exit(1);
+}
+
+// -p: не записываем. Грузим готовый .gb, мешаем кнопки, чтобы дойти до
+// воспроизведения, и рендерим wav_seconds секунд в <name>-play.wav. Для
+// A/B-сравнения "как играет собранный ROM" против LSDj-референса.
+void play_rom_to_wav(const char* path) {
+    if (gameboy.load(path, gameboy.FORCE_DMG)) {
+        fprintf(stderr, "Loading %s failed\n", path);
+        exit(1);
+    }
+    printf("Loaded %s (play-to-wav)\n", path);
+    fflush(stdout);
+    if (wav_seconds <= 0) wav_seconds = 30;
+    wait(2.f);
+    for (int i = 0; i < 12; ++i) { press(A, 0.15f); press(0); }
+    wait(1.f);
+    wav_reset();
+    wav_capturing = true;
+    int guard = 0;
+    while (wav_capturing && guard++ < 60 * (wav_seconds + 4)) run_one_frame();
+    wav_capturing = false;
+    std::string out = path;
+    size_t dot = out.rfind('.');
+    if (dot != std::string::npos) out.erase(dot);
+    out += "-play.wav";
+    wav_write(out);
 }
 
 int main(int argc, char* argv[]) {
     bool gbs_mode = false;
     bool dump_mode = false;
     bool dmg_mode = false;
+    bool play_mode = false;
 
     int c;
-    while ((c = getopt(argc, argv, "grdw:")) != -1) {
+    while ((c = getopt(argc, argv, "grdpw:")) != -1) {
         switch (c) {
+            case 'p':
+                puts("play-to-wav mode");
+                play_mode = true;
+                break;
             case 'g':
                 puts(".gbs mode enabled");
                 gbs_mode = true;
@@ -484,6 +516,14 @@ int main(int argc, char* argv[]) {
     }
 
     gameboy.setInputGetter(&input);
+
+    if (play_mode) {
+        gameboy.setWriteHandler([](char, char, unsigned long){});
+        for (; optind < argc; ++optind) play_rom_to_wav(argv[optind]);
+        puts("OK");
+        return 0;
+    }
+
     gameboy.setWriteHandler(on_ff_write);
     // Tick handlers (lcd/timer) are set dynamically in load_gb() based on LSDj version
 
