@@ -478,6 +478,7 @@ void play_rom_to_wav(const char* path, bool trace) {
     if (trace) {
         g_play_trace = fopen((base + "-play.txt").c_str(), "w");
         gameboy.setWriteHandler(play_write_handler);
+        g_play_trace_armed = true; // arm from t=0 so the trace covers boot nav + song start
     }
 
     wait(2.f);
@@ -485,7 +486,6 @@ void play_rom_to_wav(const char* path, bool trace) {
     wait(1.f);
     wav_reset();
     wav_capturing = true;
-    g_play_trace_armed = trace;
     int guard = 0;
     while (wav_capturing && guard++ < 60 * (wav_seconds + 4)) run_one_frame();
     wav_capturing = false;
