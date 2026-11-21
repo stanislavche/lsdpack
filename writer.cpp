@@ -110,8 +110,11 @@ void Writer::optimize_rule(Rule& rule) {
 void Writer::optimize_music_stream() {
     RedundantWriteRule pan(0x25);
     RedundantWriteRule pu0_sweep(0x10);
-    RedundantWriteRule pu0_pitch_lsb(0x13);
-    RedundantWriteRule pu1_pitch_lsb(0x18);
+    // [CARTRIDGE-DJ, ru] Тени младших байтов частоты CH1/CH2: сбрасываются в начале
+    // песни (NR52 гасит APU) и обновляются ещё и командами CMD_PITCH_PU0/PU1, в которые
+    // PitchRule уже свернул пары $13,$14 / $18,$19 (см. also_cmd в redundant_write_rule.h).
+    RedundantWriteRule pu0_pitch_lsb(0x13, 0, /*reset_on_song_start=*/true, CMD_PITCH_PU0);
+    RedundantWriteRule pu1_pitch_lsb(0x18, 0, /*reset_on_song_start=*/true, CMD_PITCH_PU1);
     RedundantWriteRule noi_wave(0x22);
 
     // Pulse duty/length ($11/$16): bits 7-6 are duty (a plain no-op when

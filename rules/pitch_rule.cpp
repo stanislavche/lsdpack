@@ -25,6 +25,24 @@ PitchRule::PitchRule() :
     pu1_msb_state(-1) {}
 
 void PitchRule::transform(std::deque<unsigned int>& bytes) {
+    // [CARTRIDGE-DJ, ru] PitchRule ведёт «тень» (shadow) регистров частоты CH2
+    // ($18 = NR23, младшие 8 бит; $19 = NR24, старшие 3 бита + триггер) и выкидывает
+    // запись частоты, если в железе уже то же значение. Тень обязана видеть КАЖДУЮ
+    // запись в эти регистры, иначе она «врёт» и правило выбрасывает нужную запись:
+    // CH2 застревает на старой частоте до следующей смены ноты (слышно как сломанное
+    // вибрато / глиссандо). Две дыры, закрытые здесь:
+    //   1) начало песни: LsdjPlaySong гасит NR52 и обнуляет все регистры APU, а тень
+    //      переживала границу песен -> первая запись новой песни могла пропасть;
+    //   2) одиночные записи $18 или $19 (не парой $18,$19) идут мимо свёртки в
+    //      CMD_PITCH_PU1, но тоже меняют железо -> обновляем тень и для них.
+    // Замер (сравнение с `lsdpack -r` тик-в-тик, CH1/CH2): до исправления сотни-тысячи
+    // тиков неверной частоты CH2 на песню, после — 0 во всех альбомах.
+    if (bytes[0] == FLAG_SONG_START) {
+        // NR52 is cleared on song start, wiping every APU register: forget
+        // the shadow so the new song's first pitch write is never dropped.
+        pu0_lsb_state = pu0_msb_state = pu1_lsb_state = pu1_msb_state = -1;
+        return;
+    }
     // CH3 synth pitch: fold NR33/NR34 ($1d,$1e) into one CMD_PITCH_WAV
     // (3 bytes instead of 4). Fold only, no redundant-write elimination:
     // $1d/$1e are shared with sample playback (CMD_SAMPLE_* writes them behind
@@ -63,6 +81,16 @@ void PitchRule::transform(std::deque<unsigned int>& bytes) {
         pu1_lsb_state = new_lsb;
         pu1_msb_state = new_msb;
     } else {
+        // A lone $18/$19 write (not part of a $18,$19 pair) still changes the
+        // hardware register - keep the shadow in sync, or a later pair that
+        // matches the stale shadow gets dropped (wrong CH2 pitch until the
+        // next pitch change - audible as broken vibrato). Bit 7 of $19 is the
+        // write-only trigger, not state.
+        if (bytes[0] == (0x18 | FLAG_CMD)) {
+            pu1_lsb_state = bytes[1];
+        } else if (bytes[0] == (0x19 | FLAG_CMD)) {
+            pu1_msb_state = bytes[1] & 0x7f;
+        }
         return;
     }
 

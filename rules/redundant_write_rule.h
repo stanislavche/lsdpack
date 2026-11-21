@@ -37,12 +37,24 @@ class RedundantWriteRule : public Rule {
          * the new song's establishing write. Off by default to keep the
          * long-standing rules bit-identical; set for rules added later.
          */
+        /* [CARTRIDGE-DJ, ru] also_cmd: PitchRule сворачивает пару NRx3/NRx4 в одну
+         * команду CMD_PITCH_PU0/PU1 (первый байт данных = младший байт частоты), и
+         * дальше по цепочке правил это уже не «запись $13/$18». Без also_cmd тень этого
+         * правила не видела младшие байты, записанные через CMD_PITCH_*, и могла выкинуть
+         * следующую одиночную запись $13/$18, совпавшую с устаревшей тенью. */
+        /* `also_cmd` names a folded command whose first data byte is also a
+         * write to `reg` (CMD_PITCH_PU0 -> $13, CMD_PITCH_PU1 -> $18). This
+         * rule runs after PitchRule, so without it the shadow misses every
+         * LSB written through CMD_PITCH_* and a later, non-redundant $13/$18
+         * that happens to equal the stale shadow is dropped. */
         explicit RedundantWriteRule(unsigned int reg,
                                     unsigned int require_zero_mask = 0,
-                                    bool reset_on_song_start = false)
+                                    bool reset_on_song_start = false,
+                                    int also_cmd = -1)
             : reg(reg)
             , require_zero_mask(require_zero_mask)
             , reset_on_song_start(reset_on_song_start)
+            , also_cmd(also_cmd)
             , reg_state(-1) { }
 
         size_t window_size() const override { return 2; }
@@ -52,6 +64,10 @@ class RedundantWriteRule : public Rule {
                 if (reset_on_song_start) {
                     reg_state = -1;
                 }
+                return;
+            }
+            if (also_cmd >= 0 && bytes[0] == ((unsigned int)also_cmd | FLAG_CMD)) {
+                reg_state = bytes[1];
                 return;
             }
             if (bytes[0] != (reg | FLAG_CMD)) {
@@ -69,5 +85,6 @@ class RedundantWriteRule : public Rule {
         unsigned int reg;
         unsigned int require_zero_mask;
         bool reset_on_song_start;
+        int also_cmd;
         unsigned int reg_state;
 };
